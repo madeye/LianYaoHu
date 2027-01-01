@@ -65,6 +65,7 @@ struct Options {
     writable_paths: Vec<String>,
     read_only_paths: Vec<String>,
     deny_paths: Vec<String>,
+    rlimit_nofile: Option<u64>,
 }
 
 impl Default for Options {
@@ -91,6 +92,7 @@ impl Default for Options {
             writable_paths: Vec::new(),
             read_only_paths: Vec::new(),
             deny_paths: Vec::new(),
+            rlimit_nofile: None,
         }
     }
 }
@@ -206,6 +208,7 @@ struct Prepared {
     rule_set: PFRuleSet,
     #[cfg(target_os = "linux")]
     rule_set: LinuxFirewallRuleSet,
+    rlimit_nofile: Option<u64>,
 }
 
 enum Prepare {
@@ -397,6 +400,7 @@ fn prepare(options: &Options) -> Result<Prepare> {
         #[cfg(target_os = "linux")]
         linux_sandbox,
         rule_set,
+        rlimit_nofile: options.rlimit_nofile,
     })))
 }
 
@@ -438,6 +442,7 @@ fn launch_foreground(prepared: Prepared) -> Result<i32> {
                 &prepared.profile,
                 &prepared.clean_env,
                 &prepared.policy,
+                prepared.rlimit_nofile,
             );
         }
 
@@ -458,6 +463,7 @@ fn launch_foreground(prepared: Prepared) -> Result<i32> {
             &prepared.tmpdir,
             &prepared.profile,
             &prepared.clean_env,
+            prepared.rlimit_nofile,
         )?;
 
         if let Some(mut guard) = pf_guard {
@@ -478,6 +484,7 @@ fn launch_foreground(prepared: Prepared) -> Result<i32> {
                 &prepared.linux_sandbox,
                 &prepared.clean_env,
                 &prepared.policy,
+                prepared.rlimit_nofile,
             );
         }
 
@@ -497,6 +504,7 @@ fn launch_foreground(prepared: Prepared) -> Result<i32> {
             &prepared.cwd,
             &prepared.linux_sandbox,
             &prepared.clean_env,
+            prepared.rlimit_nofile,
         )?;
 
         if let Some(mut guard) = firewall_guard {
@@ -598,7 +606,7 @@ fn launch_in_session(
             prepared.clean_env.clone(),
             rendered,
         );
-        Some(attach_policy(spec, &prepared.policy)?)
+        Some(attach_rlimit(attach_policy(spec, &prepared.policy)?, prepared.rlimit_nofile)?)
     } else {
         None
     };
@@ -1172,6 +1180,19 @@ fn parse(args: Vec<String>) -> Result<Options> {
                     .extra_environment
                     .insert(name.to_string(), env_value.to_string());
             }
+            "--rlimit-nofile" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| err("--rlimit-nofile requires a value"))?;
+                let parsed: u64 = value
+                    .parse()
+                    .map_err(|_| err(format!("--rlimit-nofile invalid value {value:?}")))?;
+                if !(16..=65536).contains(&parsed) {
+                    return Err(err("--rlimit-nofile out of range; expected 16..=65536"));
+                }
+                options.rlimit_nofile = Some(parsed);
+            }
             "--no-pf" | "--no-firewall" => options.enforce_pf = Some(false),
             "--shared-user-pf" | "--shared-user-firewall" => {
                 options.helper_group_launch = Some(false)
@@ -1418,12 +1439,14 @@ fn launch_agent(
     tmpdir: &PathBuf,
     profile: &SandboxProfile,
     clean_env: &BTreeMap<String, String>,
+    rlimit_nofile: Option<u64>,
 ) -> Result<i32> {
     create_private_dir(tmpdir)?;
     let profile_path = tmpdir.join("agent.sb");
     fs::write(&profile_path, profile.render())?;
 
-    let status = Command::new("/usr/bin/sandbox-exec")
+    let mut child = Command::new("/usr/bin/sandbox-exec");
+    child
         .arg("-f")
         .arg(&profile_path)
         // `--` keeps an option-shaped agent command out of sandbox-exec's
@@ -1432,8 +1455,9 @@ fn launch_agent(
         .args(command)
         .current_dir(cwd)
         .env_clear()
-        .envs(clean_env)
-        .status()?;
+        .envs(clean_env);
+    lianyaohu_core::launch::apply_rlimit_nofile(&mut child, rlimit_nofile);
+    let status = child.status()?;
 
     Ok(status.code().unwrap_or(1))
 }
@@ -1444,6 +1468,7 @@ fn launch_agent(
     cwd: &PathBuf,
     sandbox: &LinuxSandbox,
     clean_env: &BTreeMap<String, String>,
+    rlimit_nofile: Option<u64>,
 ) -> Result<i32> {
     let executable = command
         .first()
@@ -1455,6 +1480,7 @@ fn launch_agent(
         .env_clear()
         .envs(clean_env);
     apply_child_sandbox(&mut child, sandbox.clone());
+    lianyaohu_core::launch::apply_rlimit_nofile(&mut child, rlimit_nofile);
 
     let status = child.status()?;
 
@@ -1469,6 +1495,28 @@ fn apply_child_sandbox(command: &mut Command, sandbox: LinuxSandbox) {
                 .apply()
                 .map_err(|error| io::Error::other(error.to_string()))
         });
+    }
+}
+
+
+/// A non-default file-descriptor limit must never be silently half-enforced:
+/// it rides the versioned spec (v3), so an older root helper hard-refuses the
+/// launch instead of running the agent without the cap.
+fn attach_rlimit(spec: LaunchSpec, rlimit_nofile: Option<u64>) -> Result<LaunchSpec> {
+    match rlimit_nofile {
+        None => Ok(spec),
+        Some(nofile) => {
+            // The helper must understand spec v3; probe before shipping so the
+            // failure reaches the user's terminal as guidance, not as a daemon log line.
+            match PFHelperClient::default().supports_rlimit() {
+                Ok(true) => Ok(spec.with_rlimit(nofile)),
+                Ok(false) => Err(err(
+                    "--rlimit-nofile requires an updated root helper; run scripts/install-helper.sh, \
+                     or drop --rlimit-nofile to launch without the cap",
+                )),
+                Err(error) => Err(err(format!("root helper is unreachable: {error}"))),
+            }
+        }
     }
 }
 
@@ -1500,11 +1548,13 @@ fn launch_agent_with_session_group(
     profile: &SandboxProfile,
     clean_env: &BTreeMap<String, String>,
     policy: &SandboxPolicy,
+    rlimit_nofile: Option<u64>,
 ) -> Result<i32> {
     create_private_dir(tmpdir)?;
     let spec_path = tmpdir.join("launch.json");
     let spec = LaunchSpec::new(command.to_vec(), cwd, clean_env.clone(), profile.render());
     let spec = attach_policy(spec, policy)?;
+    let spec = attach_rlimit(spec, rlimit_nofile)?;
     spec.write_json(&spec_path)?;
 
     let result = PFHelperClient::default()
@@ -1527,6 +1577,7 @@ fn launch_agent_with_session_group(
     sandbox: &LinuxSandbox,
     clean_env: &BTreeMap<String, String>,
     policy: &SandboxPolicy,
+    rlimit_nofile: Option<u64>,
 ) -> Result<i32> {
     create_private_dir(tmpdir)?;
     let spec_path = tmpdir.join("launch.json");
@@ -1537,6 +1588,7 @@ fn launch_agent_with_session_group(
         sandbox.render_summary(),
     );
     let spec = attach_policy(spec, policy)?;
+    let spec = attach_rlimit(spec, rlimit_nofile)?;
     spec.write_json(&spec_path)?;
 
     let result = PFHelperClient::default()
@@ -1583,6 +1635,9 @@ configuration:
   `{program} config trust`. Precedence: flags > project > global.
 
 options:
+  --rlimit-nofile N           Cap the sandboxed agent's RLIMIT_NOFILE at N
+                              (16..=65536; seatbelt/landlock cannot bound fds,
+                              this can). Requires an updated root helper.
   --vpn NAME                  Select a VPN interface without prompting
                               (macOS: utun*, Linux: tun* or wg*). `--vpn none` selects
                               proxy-only mode: no VPN, all direct egress blocked (loopback

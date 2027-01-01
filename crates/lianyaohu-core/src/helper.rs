@@ -60,6 +60,14 @@ impl PFHelperClient {
         self.supports_capability("policy=1")
     }
 
+    /// Probes whether the running helper understands spec v3, which carries
+    /// the client-supplied `rlimit_nofile` cap. An old helper answers this
+    /// verb without the token — the negative signal callers with `--rlimit-nofile`
+    /// need before shipping a spec their helper would otherwise refuse.
+    pub fn supports_rlimit(&self) -> Result<bool> {
+        self.supports_capability("rlimit=1")
+    }
+
     /// Probes whether the running helper applies a client-supplied network
     /// policy to `install` requests. A helper that predates this token would
     /// install the default (weaker) rules and report success, so callers with
