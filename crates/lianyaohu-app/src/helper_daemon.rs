@@ -263,7 +263,7 @@ impl HelperDaemon {
             // versioned specs, and an old helper answers this verb with an
             // error line — which is exactly the negative signal they need.
             HelperRequest::Capabilities => Ok(format!(
-                "policy=1 install_policy=1 spec_version={LAUNCH_SPEC_VERSION}"
+                "policy=1 install_policy=1 rlimit=1 spec_version={LAUNCH_SPEC_VERSION}"
             )),
         }
     }
@@ -535,6 +535,7 @@ struct ValidatedLaunch {
     tmpdir: String,
     environment: BTreeMap<String, String>,
     policy: SandboxPolicy,
+    rlimit_nofile: Option<u64>,
 }
 
 fn validate_launch(spec: &LaunchSpec, uid: u32) -> Result<ValidatedLaunch> {
@@ -604,6 +605,7 @@ fn validate_launch_against_homes(
         tmpdir,
         environment,
         policy,
+        rlimit_nofile: spec.rlimit_nofile,
     })
 }
 
@@ -1123,6 +1125,7 @@ fn run_launch_spec(
         &groups_csv,
         &profile_arg,
         &launch.command,
+        launch.rlimit_nofile,
     );
     command
         .current_dir(&launch.cwd)
@@ -1155,6 +1158,7 @@ fn sandbox_exec_command(
     groups_csv: &str,
     profile_arg: &str,
     client_command: &[String],
+    rlimit_nofile: Option<u64>,
 ) -> Command {
     let mut command = Command::new("/bin/launchctl");
     command
@@ -1164,7 +1168,13 @@ fn sandbox_exec_command(
         .arg("drop-exec")
         .arg(uid.to_string())
         .arg(session_gid.to_string())
-        .arg(groups_csv)
+        .arg(groups_csv);
+    if let Some(nofile) = rlimit_nofile {
+        // drop-exec applies this as RLIMIT_NOFILE before exec'ing the agent;
+        // the flag lives before `--` so the client command can never carry it.
+        command.arg("--rlimit-nofile").arg(nofile.to_string());
+    }
+    command
         .arg("--")
         .arg("/usr/bin/sandbox-exec")
         .arg("-f")
@@ -1210,6 +1220,9 @@ fn run_launch_spec(
     let supplementary_groups = supplementary_groups_for_uid(uid, primary_gid)?;
     drop_child_credentials(&mut command, uid, session_gid, supplementary_groups);
     apply_child_sandbox(&mut command, sandbox);
+    // RLIMIT_NOFILE survives exec; seatbelt/landlock/seccomp cannot bound
+    // the fd table themselves, so the cap must land before exec.
+    lianyaohu_core::launch::apply_rlimit_nofile(&mut command, launch.rlimit_nofile);
 
     let status = command.status()?;
     Ok(status
@@ -1228,12 +1241,18 @@ fn run_launch_spec(
 /// and this function never returns.
 #[cfg(target_os = "macos")]
 pub fn drop_exec(args: &[String]) -> Result<()> {
-    let (uid, gid, groups, command) = parse_drop_exec_args(args)?;
-    let groups = groups
-        .iter()
-        .map(|group| *group as libc::gid_t)
-        .collect::<Vec<_>>();
+    let (uid, gid, groups, rlimit_nofile, command) = parse_drop_exec_args(args)?;
+    let groups: Vec<libc::gid_t> = groups.iter().map(|g| *g as libc::gid_t).collect();
     unsafe {
+        if let Some(nofile) = rlimit_nofile {
+            let limit = libc::rlimit {
+                rlim_cur: nofile,
+                rlim_max: nofile,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                return Err(err(format!("setrlimit(RLIMIT_NOFILE): {}", io::Error::last_os_error())));
+            }
+        }
         if libc::setgroups(groups.len() as _, groups.as_ptr()) != 0 {
             return Err(err(format!("setgroups: {}", io::Error::last_os_error())));
         }
@@ -1263,9 +1282,29 @@ pub fn drop_exec(args: &[String]) -> Result<()> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn parse_drop_exec_args(args: &[String]) -> Result<(u32, u32, Vec<u32>, Vec<String>)> {
-    const USAGE: &str = "usage: lianyaohu drop-exec <uid> <gid> <groups-csv> -- <command...>";
-    let [uid, gid, groups_csv, separator, command @ ..] = args else {
+fn parse_drop_exec_args(
+    args: &[String],
+) -> Result<(u32, u32, Vec<u32>, Option<u64>, Vec<String>)> {
+    const USAGE: &str =
+        "usage: lianyaohu drop-exec <uid> <gid> <groups-csv> [--rlimit-nofile N] -- <command...>";
+    let mut owned: Vec<String> = args.to_vec();
+    let mut rlimit_nofile = None;
+    // Optional flag between the positional groups-csv and the `--` separator.
+    if let Some(flag_at) = owned.iter().position(|arg| arg == "--rlimit-nofile") {
+        let value = owned
+            .get(flag_at + 1)
+            .cloned()
+            .ok_or_else(|| err("--rlimit-nofile requires a value"))?;
+        let parsed: u64 = value
+            .parse()
+            .map_err(|_| err(format!("--rlimit-nofile invalid value {value:?}")))?;
+        if !(16..=65536).contains(&parsed) {
+            return Err(err("--rlimit-nofile out of range; expected 16..=65536"));
+        }
+        rlimit_nofile = Some(parsed);
+        owned.drain(flag_at..flag_at + 2);
+    }
+    let [uid, gid, groups_csv, separator, command @ ..] = owned.as_slice() else {
         return Err(err(USAGE));
     };
     if separator != "--" || command.is_empty() {
@@ -1289,7 +1328,7 @@ fn parse_drop_exec_args(args: &[String]) -> Result<(u32, u32, Vec<u32>, Vec<Stri
             })
             .collect::<Result<Vec<_>>>()?
     };
-    Ok((uid, gid, groups, command.to_vec()))
+    Ok((uid, gid, groups, rlimit_nofile, command.to_vec()))
 }
 
 #[cfg(target_os = "linux")]
@@ -1846,9 +1885,11 @@ mod tests {
 
     #[test]
     fn parse_drop_exec_args_accepts_full_form() {
-        let (uid, gid, groups, command) =
+        let (uid, gid, groups, rlimit, command) =
             parse_drop_exec_args(&args(&["501", "601", "20,12,61", "--", "/bin/echo", "ok"]))
                 .unwrap();
+
+        assert_eq!(rlimit, None);
 
         assert_eq!(uid, 501);
         assert_eq!(gid, 601);
@@ -1858,7 +1899,7 @@ mod tests {
 
     #[test]
     fn parse_drop_exec_args_accepts_empty_groups() {
-        let (_, _, groups, _) =
+        let (_, _, groups, _, _) =
             parse_drop_exec_args(&args(&["501", "601", "", "--", "/bin/echo"])).unwrap();
 
         assert!(groups.is_empty());
@@ -2171,6 +2212,7 @@ mod tests {
             "20,12",
             "/var/run/lianyaohu/profile-501.sb",
             &["-p".to_string(), "(allow default)".to_string()],
+            None,
         );
 
         assert_eq!(command.get_program(), "/bin/launchctl");
@@ -2188,6 +2230,47 @@ mod tests {
         ]
         .map(ToString::to_string);
         assert!(args.ends_with(&expected_tail), "{args:?}");
+    }
+
+    #[test]
+    fn sandbox_exec_argv_carries_rlimit_before_separator() {
+        let command = sandbox_exec_command(
+            Path::new("/usr/local/bin/lianyaohu"),
+            501,
+            2_000_000,
+            "20,12",
+            "/var/run/lianyaohu/profile-501.sb",
+            &["/bin/echo".to_string()],
+            Some(512),
+        );
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect::<Vec<_>>();
+        let rl = args.iter().position(|a| a == "--rlimit-nofile").expect("flag present");
+        assert_eq!(args[rl + 1], "512");
+        // The flag is a helper-built argument: it must precede the `--` that
+        // terminates drop-exec's own option parsing.
+        let sep = args.iter().position(|a| a == "--").expect("separator present");
+        assert!(rl < sep, "{args:?}");
+    }
+
+    #[test]
+    fn parse_drop_exec_args_accepts_rlimit_flag() {
+        let (uid, gid, groups, rlimit, command) = parse_drop_exec_args(&args(&[
+            "501", "601", "20,12", "--rlimit-nofile", "512", "--", "/bin/echo", "ok",
+        ]))
+        .unwrap();
+        assert_eq!((uid, gid), (501, 601));
+        assert_eq!(groups, vec![20, 12]);
+        assert_eq!(rlimit, Some(512));
+        assert_eq!(command, args(&["/bin/echo", "ok"]));
+
+        // Out of range is refused.
+        assert!(parse_drop_exec_args(&args(&[
+            "501", "601", "20", "--rlimit-nofile", "4", "--", "/bin/echo"
+        ]))
+        .is_err());
     }
 
     #[test]

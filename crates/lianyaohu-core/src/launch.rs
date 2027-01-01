@@ -84,8 +84,32 @@ impl AbandonedReads {
 }
 
 /// The newest spec revision this build understands. Legacy specs carry no
-/// version field (0); specs with a custom sandbox policy carry 2.
-pub const LAUNCH_SPEC_VERSION: u32 = 2;
+/// version field (0); specs with a custom sandbox policy carry 2; specs that
+/// request a file-descriptor limit carry 3 (older helpers must refuse rather
+/// than silently ignore it). Anything newer is rejected.
+pub const LAUNCH_SPEC_VERSION: u32 = 3;
+
+/// Applies `RLIMIT_NOFILE` to a command as a pre-exec hook, so the sandboxed
+/// agent inherits a bounded fd table across `exec`. Seatbelt/Landlock cannot
+/// bound file descriptors — this cap is the layer that survives them.
+/// No-op when `nofile` is `None`.
+#[cfg(unix)]
+pub fn apply_rlimit_nofile(command: &mut std::process::Command, rlimit_nofile: Option<u64>) {
+    let Some(nofile) = rlimit_nofile else { return };
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        command.pre_exec(move || {
+            let limit = libc::rlimit {
+                rlim_cur: nofile,
+                rlim_max: nofile,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct LaunchSpec {
@@ -101,6 +125,13 @@ pub struct LaunchSpec {
     /// `None` means exactly the built-in policy (today's behavior).
     #[serde(default)]
     pub policy: Option<SandboxPolicy>,
+    /// Soft `RLIMIT_NOFILE` applied to the sandboxed agent before exec.
+    /// Seatbelt/Landlock cannot bound file descriptors, so a misbehaving
+    /// agent inside the sandbox could still exhaust the per-process FD
+    /// table of the (root-helper-dropped) session; this is the cap.
+    /// Carries spec_version 3: older helpers refuse rather than ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rlimit_nofile: Option<u64>,
 }
 
 impl LaunchSpec {
@@ -117,6 +148,7 @@ impl LaunchSpec {
             sandbox_profile: sandbox_profile.into(),
             spec_version: 0,
             policy: None,
+            rlimit_nofile: None,
         }
     }
 
@@ -125,6 +157,14 @@ impl LaunchSpec {
     pub fn with_policy(mut self, policy: SandboxPolicy) -> Self {
         self.spec_version = LAUNCH_SPEC_VERSION;
         self.policy = Some(policy);
+        self
+    }
+
+    /// Attaches a file-descriptor limit, upgrading the spec so an older
+    /// helper rejects it instead of ignoring the cap.
+    pub fn with_rlimit(mut self, nofile: u64) -> Self {
+        self.spec_version = LAUNCH_SPEC_VERSION;
+        self.rlimit_nofile = Some(nofile);
         self
     }
 
@@ -147,6 +187,13 @@ impl LaunchSpec {
         }
         if let Some(policy) = &self.policy {
             policy.validate()?;
+        }
+        if let Some(nofile) = self.rlimit_nofile {
+            if !(16..=65536).contains(&nofile) {
+                return Err(err(format!(
+                    "launch spec rlimit_nofile {nofile} out of range; expected 16..=65536"
+                )));
+            }
         }
         Ok(())
     }
@@ -317,6 +364,36 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn rlimit_upgrades_spec_and_validates_range() {
+        let spec = sample_spec().with_rlimit(512);
+        assert_eq!(spec.spec_version, LAUNCH_SPEC_VERSION);
+        assert_eq!(spec.rlimit_nofile, Some(512));
+        assert!(spec.validate().is_ok());
+
+        let too_small = sample_spec().with_rlimit(4);
+        assert!(too_small.validate().is_err());
+        let too_big = sample_spec().with_rlimit(1 << 20);
+        assert!(too_big.validate().is_err());
+    }
+
+    #[test]
+    fn rlimit_round_trips_through_json_and_older_specs_stay_v0() {
+        let spec = sample_spec().with_rlimit(512);
+        let json = serde_json::to_string(&spec).unwrap();
+        let parsed: LaunchSpec = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.rlimit_nofile, Some(512));
+        assert_eq!(parsed.spec_version, LAUNCH_SPEC_VERSION);
+
+        // Legacy/default specs carry no rlimit and stay at v0 — an old helper
+        // must keep accepting them.
+        let legacy = sample_spec();
+        assert_eq!(legacy.spec_version, 0);
+        assert_eq!(legacy.rlimit_nofile, None);
+        let serialized = serde_json::to_string(&legacy).unwrap();
+        assert!(!serialized.contains("rlimit_nofile"));
     }
 
     fn sample_spec() -> LaunchSpec {
